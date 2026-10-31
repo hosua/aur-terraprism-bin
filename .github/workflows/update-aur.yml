@@ -1,0 +1,100 @@
+name: Update AUR package
+
+on:
+  schedule:
+    - cron: '0 6 * * *'   # daily 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Deploy even if PKGBUILD is already current'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-aur
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for new release, build & verify
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    outputs:
+      updated: ${{ steps.bump.outputs.updated }}
+      version: ${{ steps.bump.outputs.new_version }}
+    steps:
+      - name: Install build tooling
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git jq sudo
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - uses: actions/checkout@v4
+
+      - name: Bump PKGBUILD to latest release
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          scripts/update.sh
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "updated=true"  >> "$GITHUB_OUTPUT" ;;
+            2) echo "updated=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit $rc ;;
+          esac
+          # always expose the version so forced deploys get a commit message
+          echo "new_version=$(sed -n 's/^pkgver=//p' PKGBUILD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build package & regenerate .SRCINFO
+        if: steps.bump.outputs.updated == 'true' || inputs.force
+        run: |
+          chown -R builder .
+          sudo -u builder makepkg -f --noconfirm
+          sudo -u builder makepkg --printsrcinfo > .SRCINFO
+          ver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          bin=$(sed -n 's/^_pkgname=//p' PKGBUILD)
+          ./pkg/terraprism-bin/usr/bin/"$bin" --help > /dev/null
+          # Upstream hardcodes the version as a const and forgot to bump it for v0.13.0
+          # (that binary prints v0.12.0). A mismatch is a warning so it can't block a release.
+          if ! ./pkg/terraprism-bin/usr/bin/"$bin" --version | grep -qF "v$ver"; then
+            echo "::warning::$bin --version does not report v$ver (upstream forgot to bump its version const)"
+          fi
+
+      - name: Commit bump to this repo
+        if: steps.bump.outputs.updated == 'true'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config user.name  'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          ver="${{ steps.bump.outputs.new_version }}"
+          git add PKGBUILD .SRCINFO
+          git commit -m "chore: bump terraprism-bin to $ver"
+          git tag -a "v$ver" -m "Release v$ver"
+          git push --follow-tags
+
+  deploy:
+    name: Publish to AUR
+    needs: check
+    if: needs.check.outputs.updated == 'true' || inputs.force
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Publish
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: terraprism-bin
+          pkgbuild: ./PKGBUILD
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "Update to ${{ needs.check.outputs.version }}"
+          ssh_keyscan_types: rsa,ecdsa,ed25519
